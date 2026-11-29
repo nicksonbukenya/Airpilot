@@ -1,0 +1,11 @@
+{
+  "name": "AirPilot",
+  "description": "Hands-free voice and air-gesture phone control, system navigation, and universal dictation for driving and cooking.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
