@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -133,9 +134,19 @@ class VoiceRecognitionManager(
   private fun ensureRecognizer(): SpeechRecognizer {
     val current = speechRecognizer
     if (current != null) return current
-    return SpeechRecognizer.createSpeechRecognizer(context.applicationContext).also { sr ->
-      sr.setRecognitionListener(listener)
-      speechRecognizer = sr
+    val sr =
+      if (
+        !AirPilotBus.isNetworkOnline.value &&
+          Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+      ) {
+        SpeechRecognizer.createOnDeviceSpeechRecognizer(context.applicationContext)
+      } else {
+        SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+      }
+    return sr.also {
+      it.setRecognitionListener(listener)
+      speechRecognizer = it
     }
   }
 
@@ -150,6 +161,9 @@ class VoiceRecognitionManager(
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+        if (!AirPilotBus.isNetworkOnline.value) {
+          putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
       }
 
     runCatching {

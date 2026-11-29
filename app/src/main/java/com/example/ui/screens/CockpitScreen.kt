@@ -124,16 +124,17 @@ fun CockpitScreen(
           ) {
             StatusBadgePill(
               text =
-                if (uiState.isVoiceListening) "MIC LIVE • ${"%.1f".format(uiState.micRmsDb)} dB"
+                if (!uiState.isNetworkOnline) "OFFLINE • LOCAL"
+                else if (uiState.isVoiceListening) "MIC LIVE • ${"%.1f".format(uiState.micRmsDb)} dB"
                 else "MIC STANDBY",
-              active = uiState.isVoiceListening,
+              active = uiState.isVoiceListening || !uiState.isNetworkOnline,
+              useAmber = !uiState.isNetworkOnline,
             )
             StatusBadgePill(
               text =
                 if (uiState.sensorTelemetry.proximityNear) "HAND NEAR"
                 else if (uiState.sensorTelemetry.cameraActive) "CAM + PROX ARMED"
-                else if (uiState.sensorTelemetry.proximityAvailable) "PROX ARMED"
-                else "SENSORS READY",
+                else "${uiState.customGestures.count { it.isEnabled }} CUSTOM • LOCAL",
               active = uiState.sensorTelemetry.proximityNear || uiState.sensorTelemetry.cameraActive,
               useAmber = true,
             )

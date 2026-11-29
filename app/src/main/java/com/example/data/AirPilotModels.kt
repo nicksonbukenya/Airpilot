@@ -56,7 +56,7 @@ enum class AirGestureType(
   ),
 }
 
-enum class PilotAction(val label: String, val category: String) {
+enum class PilotAction(val label: String, val category: String, val supportsPayload: Boolean = false) {
   SCROLL_DOWN("Scroll Down", "Navigation"),
   SCROLL_UP("Scroll Up", "Navigation"),
   SWIPE_LEFT("Swipe Left", "Navigation"),
@@ -65,16 +65,62 @@ enum class PilotAction(val label: String, val category: String) {
   GO_HOME("Go Home", "System"),
   OPEN_RECENTS("Switch Apps (Recents)", "System"),
   OPEN_NOTIFICATIONS("Open Notifications", "System"),
+  OPEN_QUICK_SETTINGS("Quick Settings", "System"),
+  TAKE_SCREENSHOT("Take Screenshot", "System"),
   MEDIA_PLAY_PAUSE("Play / Pause Media", "Media"),
   MEDIA_NEXT("Next Track", "Media"),
   MEDIA_PREVIOUS("Previous Track", "Media"),
   VOLUME_UP("Volume Up", "Media"),
   VOLUME_DOWN("Volume Down", "Media"),
+  TOGGLE_MUTE("Mute / Unmute Audio", "Media"),
   TOGGLE_VOICE_LISTENING("Toggle Voice Mic", "Voice"),
   TOGGLE_DICTATION_MODE("Toggle Dictation Mode", "Typing"),
   TAP_CENTER("Tap Screen Center", "Navigation"),
   SUBMIT_ENTER("Send / Enter", "Typing"),
+  SET_FIVE_MIN_TIMER("Start Kitchen Timer", "Cooking", supportsPayload = true),
+  LAUNCH_MAPS("Open Maps", "Driving"),
+  TYPE_QUICK_PHRASE("Type Preset Phrase", "Typing", supportsPayload = true),
 }
+
+enum class CustomGestureTriggerKind(val label: String, val description: String) {
+  CAMERA_TRAJECTORY(
+    label = "Camera Motion Path",
+    description = "Multi-direction hand movement in front of camera",
+  ),
+  PROXIMITY_RHYTHM(
+    label = "Proximity Pulse Pattern",
+    description = "Custom sequence of waves and holds near top sensor",
+  ),
+}
+
+enum class MotionDirectionToken(val symbol: String, val label: String) {
+  LEFT("←", "Left"),
+  RIGHT("→", "Right"),
+  UP("↑", "Up"),
+  DOWN("↓", "Down"),
+}
+
+enum class ProximityPulseToken(val code: String, val label: String) {
+  WAVE("W", "Wave"),
+  HOLD("H", "Hold"),
+}
+
+data class MotionSample(val dx: Float, val dy: Float)
+
+data class CustomAirGesture(
+  val id: String,
+  val name: String,
+  val modeScope: String,
+  val triggerKind: CustomGestureTriggerKind,
+  val patternSignature: String,
+  val motionTokens: String,
+  val action: PilotAction,
+  val actionPayload: String,
+  val sensitivityOverride: Float,
+  val isEnabled: Boolean,
+  val triggerCount: Int,
+  val createdAt: Long,
+)
 
 @Serializable
 data class VoiceShortcut(

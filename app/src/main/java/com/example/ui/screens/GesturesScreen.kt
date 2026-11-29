@@ -26,25 +26,30 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraFront
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -66,10 +71,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.AirGestureType
+import com.example.data.CustomAirGesture
+import com.example.data.CustomGestureTriggerKind
 import com.example.data.PilotAction
 import com.example.data.SensorTelemetryState
 import com.example.engine.AirGestureEngine
 import com.example.ui.AirPilotUiState
+import com.example.ui.components.CustomGestureStudioSheet
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -83,16 +91,80 @@ fun GesturesScreen(
   onCooldownChange: (Long) -> Unit,
   onUpdateMapping: (AirGestureType, PilotAction) -> Unit,
   onTestGesture: (AirGestureType) -> Unit,
+  onTestCustomGesture: (CustomAirGesture) -> Unit,
+  onToggleCustomGestureEnabled: (String, Boolean) -> Unit,
+  onDeleteCustomGesture: (String) -> Unit,
+  onStartCustomRecording: () -> Unit,
+  onStopCustomRecording: () -> Unit,
+  onSaveCustomGesture: (
+    name: String,
+    modeScope: String,
+    triggerKind: CustomGestureTriggerKind,
+    patternSignature: String,
+    motionTokens: String,
+    action: PilotAction,
+    actionPayload: String,
+    sensitivityOverride: Float,
+  ) -> Unit,
   onRequestCameraPermission: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var editingGesture by remember { mutableStateOf<AirGestureType?>(null) }
+  var showCustomStudio by remember { mutableStateOf(false) }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
+    // 0. Offline-First Local Mapping Engine Status Banner
+    item {
+      Surface(
+        modifier = Modifier.fillMaxWidth().testTag("local_offline_banner"),
+        shape = RoundedCornerShape(16.dp),
+        color =
+          if (!uiState.isNetworkOnline) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+          else MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+        border =
+          BorderStroke(
+            1.dp,
+            if (!uiState.isNetworkOnline) MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+            else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f),
+          ),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector =
+              if (!uiState.isNetworkOnline) Icons.Default.CloudOff else Icons.Default.Storage,
+            contentDescription = null,
+            tint =
+              if (!uiState.isNetworkOnline) MaterialTheme.colorScheme.secondary
+              else MaterialTheme.colorScheme.tertiary,
+            modifier = Modifier.size(20.dp),
+          )
+          Spacer(modifier = Modifier.width(10.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text =
+                if (!uiState.isNetworkOnline) "Limited / Offline Mode • Local Engine Active"
+                else "Offline-Ready Local Gesture Store",
+              style = MaterialTheme.typography.titleSmall,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text =
+                "${uiState.customGestures.count { it.isEnabled }} custom rules • ${uiState.builtInMappings.size} mapped gestures in SQLite",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+
     // 1. Live Sensor & Front-Camera Motion Lab
     item {
       Card(
@@ -136,7 +208,6 @@ fun GesturesScreen(
 
           Spacer(modifier = Modifier.height(12.dp))
 
-          // Proximity Sensor Switch + Live Readout
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -169,7 +240,6 @@ fun GesturesScreen(
 
           Spacer(modifier = Modifier.height(10.dp))
 
-          // Front Camera Air-Swipe Switch + Live Optical Flow Radar
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -237,7 +307,6 @@ fun GesturesScreen(
 
           Spacer(modifier = Modifier.height(14.dp))
 
-          // Sensitivity & Cooldown Tuning
           Text(
             text = "Motion Sensitivity: ${(uiState.prefs.gestureSensitivity * 100).toInt()}%",
             style = MaterialTheme.typography.labelMedium,
@@ -264,7 +333,7 @@ fun GesturesScreen(
 
           Spacer(modifier = Modifier.height(8.dp))
           Text(
-            text = "Test Gesture Trigger",
+            text = "Test Built-In Gesture",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -292,22 +361,98 @@ fun GesturesScreen(
       }
     }
 
-    // 2. Gesture -> Action Mapping List
+    // 2. Custom User-Defined Air Gestures Section
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "Custom Air Gestures",
+            style = MaterialTheme.typography.titleMedium,
+          )
+          Text(
+            text = "Define multi-step air paths & proximity rhythms locally",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        FilledTonalButton(
+          onClick = { showCustomStudio = true },
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("create_custom_gesture_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.Add,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("Define")
+        }
+      }
+    }
+
+    if (uiState.customGestures.isEmpty()) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(16.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerLow,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Text(
+            text = "No custom air gestures yet. Tap Define to create an offline air-motion or wave-rhythm rule.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp),
+          )
+        }
+      }
+    } else {
+      items(uiState.customGestures, key = { it.id }) { custom ->
+        CustomGestureRuleCard(
+          gesture = custom,
+          onTest = { onTestCustomGesture(custom) },
+          onToggleEnabled = { enabled -> onToggleCustomGestureEnabled(custom.id, enabled) },
+          onDelete = { onDeleteCustomGesture(custom.id) },
+        )
+      }
+    }
+
+    // 3. Built-In Gesture -> Action Mapping List
     item {
       Text(
-        text = "Gesture Action Mappings (${uiState.prefs.activeMode.label})",
+        text = "Built-In Gesture Mappings (${uiState.prefs.activeMode.label})",
         style = MaterialTheme.typography.titleMedium,
       )
     }
 
     items(AirGestureType.entries, key = { it.name }) { gesture ->
-      val mappedAction = uiState.prefs.gestureMappings[gesture] ?: PilotAction.SCROLL_DOWN
+      val mappedAction = uiState.builtInMappings[gesture] ?: PilotAction.SCROLL_DOWN
       GestureMappingCard(
         gesture = gesture,
         mappedAction = mappedAction,
         onClick = { editingGesture = gesture },
       )
     }
+  }
+
+  if (showCustomStudio) {
+    CustomGestureStudioSheet(
+      activeMode = uiState.prefs.activeMode,
+      isRecordingLive = uiState.isRecordingCustomGesture,
+      recordedMotionSamples = uiState.recordedMotionSamples,
+      recordedProximityTokens = uiState.recordedProximityTokens,
+      onStartLiveRecording = onStartCustomRecording,
+      onStopLiveRecording = onStopCustomRecording,
+      onDismiss = { showCustomStudio = false },
+      onSave = { name, scope, kind, signature, tokens, action, payload, sensitivity ->
+        onSaveCustomGesture(name, scope, kind, signature, tokens, action, payload, sensitivity)
+        showCustomStudio = false
+      },
+    )
   }
 
   editingGesture?.let { targetGesture ->
@@ -331,7 +476,7 @@ fun GesturesScreen(
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           items(PilotAction.entries) { action ->
-            val selected = uiState.prefs.gestureMappings[targetGesture] == action
+            val selected = uiState.builtInMappings[targetGesture] == action
             Surface(
               modifier =
                 Modifier.fillMaxWidth()
@@ -371,6 +516,122 @@ fun GesturesScreen(
           }
         }
         Spacer(modifier = Modifier.height(16.dp))
+      }
+    }
+  }
+}
+
+@Composable
+private fun CustomGestureRuleCard(
+  gesture: CustomAirGesture,
+  onTest: () -> Unit,
+  onToggleEnabled: (Boolean) -> Unit,
+  onDelete: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("custom_gesture_card_${gesture.id}"),
+    shape = RoundedCornerShape(18.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border =
+      BorderStroke(
+        1.dp,
+        if (gesture.isEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        else MaterialTheme.colorScheme.outlineVariant,
+      ),
+  ) {
+    Column(modifier = Modifier.padding(14.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = MaterialTheme.colorScheme.primaryContainer,
+          modifier = Modifier.size(38.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector =
+                if (gesture.triggerKind == CustomGestureTriggerKind.CAMERA_TRAJECTORY) {
+                  Icons.Default.Swipe
+                } else {
+                  Icons.Default.PanTool
+                },
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = gesture.name,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+          )
+          Text(
+            text = "${gesture.motionTokens} • ${gesture.modeScope}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+        }
+        Switch(
+          checked = gesture.isEnabled,
+          onCheckedChange = onToggleEnabled,
+          modifier = Modifier.testTag("toggle_custom_gesture_${gesture.id}"),
+        )
+      }
+
+      Spacer(modifier = Modifier.height(8.dp))
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = MaterialTheme.colorScheme.secondaryContainer,
+        ) {
+          val actionLabel =
+            if (gesture.actionPayload.isNotBlank()) "${gesture.action.label}: ${gesture.actionPayload}"
+            else gesture.action.label
+          Text(
+            text = actionLabel,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+            text = "${gesture.triggerCount}×",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          IconButton(
+            onClick = onTest,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("test_custom_${gesture.id}"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.PlayArrow,
+              contentDescription = "Test ${gesture.name}",
+              tint = MaterialTheme.colorScheme.primary,
+            )
+          }
+          IconButton(
+            onClick = onDelete,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("delete_custom_${gesture.id}"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.DeleteOutline,
+              contentDescription = "Delete ${gesture.name}",
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
       }
     }
   }
@@ -460,7 +721,6 @@ private fun CameraMotionPreviewCard(
       }
     }
 
-    // Live Optical Flow Crosshair + Vector Arrow
     Canvas(modifier = Modifier.fillMaxSize()) {
       val center = Offset(size.width / 2f, size.height / 2f)
       drawCircle(

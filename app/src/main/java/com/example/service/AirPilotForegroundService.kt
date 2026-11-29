@@ -22,8 +22,14 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.example.MainActivity
 import com.example.R
+import com.example.data.AirGestureType
 import com.example.data.AirPilotPreferences
+import com.example.data.GestureDefaults
+import com.example.data.PilotAction
+import com.example.data.PilotMode
 import com.example.data.PreferencesRepository
+import com.example.data.local.AirPilotDatabase
+import com.example.data.local.GestureMappingRepository
 import com.example.engine.ActionDispatcher
 import com.example.engine.AirGestureEngine
 import com.example.engine.AirPilotBus
@@ -36,6 +42,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class AirPilotForegroundService : Service(), LifecycleOwner {
@@ -47,11 +55,14 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
   private lateinit var prefsRepo: PreferencesRepository
+  private lateinit var gestureRepo: GestureMappingRepository
   private lateinit var dispatcher: ActionDispatcher
   private lateinit var voiceManager: VoiceRecognitionManager
   private lateinit var gestureEngine: AirGestureEngine
 
   private var currentPrefs = AirPilotPreferences()
+  private var activeBuiltInMappings: Map<AirGestureType, PilotAction> =
+    GestureDefaults.defaultMappings()
   private var cameraExecutor: ExecutorService? = null
   private var boundCameraProvider: ProcessCameraProvider? = null
   private var isBackgroundCameraBound = false
@@ -63,15 +74,24 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
     lifecycleRegistry.currentState = Lifecycle.State.RESUMED
 
     prefsRepo = PreferencesRepository(this)
+    gestureRepo =
+      GestureMappingRepository(AirPilotDatabase.getInstance(this).gestureMappingDao())
     dispatcher = ActionDispatcher(this)
     voiceManager =
       VoiceRecognitionManager(this) { transcript ->
         handleTranscript(transcript)
       }
     gestureEngine =
-      AirGestureEngine(this) { gesture ->
-        dispatcher.executeGesture(gesture, currentPrefs.gestureMappings)
-      }
+      AirGestureEngine(
+        context = this,
+        onGestureDetected = { gesture ->
+          dispatcher.executeGesture(gesture, activeBuiltInMappings)
+        },
+        onCustomGestureDetected = { custom ->
+          dispatcher.executeCustomGesture(custom)
+          serviceScope.launch { gestureRepo.incrementTriggerCount(custom.id) }
+        },
+      )
 
     dispatcher.onSpeak = { msg -> voiceManager.speak(msg) }
     dispatcher.onStopPilot = { stopPilotService() }
@@ -83,11 +103,13 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
       }
     }
     dispatcher.onModeChanged = { newMode ->
-      serviceScope.launch { prefsRepo.setPilotMode(newMode, applyModePreset = true) }
+      serviceScope.launch { prefsRepo.setPilotMode(newMode, applyModePreset = false) }
     }
 
+    serviceScope.launch { gestureRepo.ensureSeeded() }
     createNotificationChannel()
     observePreferences()
+    observeRoomGestureMappings()
     observeControlCommands()
   }
 
@@ -140,6 +162,7 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
         voiceManager.autoPunctuation = prefs.autoPunctuation
         voiceManager.customShortcuts = prefs.customShortcuts
 
+        gestureEngine.activeMode = prefs.activeMode
         gestureEngine.proximityEnabled = prefs.proximityGestureEnabled
         gestureEngine.sensitivity = prefs.gestureSensitivity
         gestureEngine.cooldownMs = prefs.gestureCooldownMs
@@ -152,6 +175,23 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
         if (AirPilotBus.isServiceRunning.value) {
           syncBackgroundCamera(prefs)
         }
+      }
+    }
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private fun observeRoomGestureMappings() {
+    serviceScope.launch {
+      prefsRepo.preferencesFlow
+        .map { it.activeMode }
+        .flatMapLatest { mode -> gestureRepo.observeBuiltInMappings(mode) }
+        .collect { mappings ->
+          activeBuiltInMappings = mappings
+        }
+    }
+    serviceScope.launch {
+      gestureRepo.customGesturesFlow.collect { customList ->
+        gestureEngine.customGestures = customList
       }
     }
   }
@@ -171,7 +211,11 @@ class AirPilotForegroundService : Service(), LifecycleOwner {
           is ServiceControlCommand.SpeakFeedback -> voiceManager.speak(cmd.text)
           is ServiceControlCommand.SimulateTranscript -> handleTranscript(cmd.transcript)
           is ServiceControlCommand.TriggerGesture ->
-            dispatcher.executeGesture(cmd.gesture, currentPrefs.gestureMappings)
+            dispatcher.executeGesture(cmd.gesture, activeBuiltInMappings)
+          is ServiceControlCommand.TriggerCustomGesture -> {
+            dispatcher.executeCustomGesture(cmd.customGesture)
+            serviceScope.launch { gestureRepo.incrementTriggerCount(cmd.customGesture.id) }
+          }
           ServiceControlCommand.StopPilot -> stopPilotService()
           ServiceControlCommand.StartPilot -> {
             if (!AirPilotBus.isVoiceListening.value && voiceManager.hasMicPermission()) {

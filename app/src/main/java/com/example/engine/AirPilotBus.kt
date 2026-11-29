@@ -3,8 +3,11 @@ package com.example.engine
 import com.example.data.AirGestureType
 import com.example.data.CommandLogEntry
 import com.example.data.CommandSource
+import com.example.data.CustomAirGesture
 import com.example.data.GestureEvent
+import com.example.data.MotionSample
 import com.example.data.PilotAction
+import com.example.data.ProximityPulseToken
 import com.example.data.SensorTelemetryState
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -22,6 +25,7 @@ sealed interface ServiceControlCommand {
   data class SpeakFeedback(val text: String) : ServiceControlCommand
   data class SimulateTranscript(val transcript: String) : ServiceControlCommand
   data class TriggerGesture(val gesture: AirGestureType) : ServiceControlCommand
+  data class TriggerCustomGesture(val customGesture: CustomAirGesture) : ServiceControlCommand
 }
 
 object AirPilotBus {
@@ -71,6 +75,19 @@ object AirPilotBus {
 
   private val _commandHistory = MutableStateFlow<List<CommandLogEntry>>(emptyList())
   val commandHistory: StateFlow<List<CommandLogEntry>> = _commandHistory.asStateFlow()
+
+  private val _isNetworkOnline = MutableStateFlow(true)
+  val isNetworkOnline: StateFlow<Boolean> = _isNetworkOnline.asStateFlow()
+
+  private val _isRecordingCustomGesture = MutableStateFlow(false)
+  val isRecordingCustomGesture: StateFlow<Boolean> = _isRecordingCustomGesture.asStateFlow()
+
+  private val _recordedMotionSamples = MutableStateFlow<List<MotionSample>>(emptyList())
+  val recordedMotionSamples: StateFlow<List<MotionSample>> = _recordedMotionSamples.asStateFlow()
+
+  private val _recordedProximityTokens = MutableStateFlow<List<ProximityPulseToken>>(emptyList())
+  val recordedProximityTokens: StateFlow<List<ProximityPulseToken>> =
+    _recordedProximityTokens.asStateFlow()
 
   private val _controlCommands = MutableSharedFlow<ServiceControlCommand>(extraBufferCapacity = 16)
   val controlCommands: SharedFlow<ServiceControlCommand> = _controlCommands.asSharedFlow()
@@ -160,6 +177,30 @@ object AirPilotBus {
 
   fun clearHistory() {
     _commandHistory.value = emptyList()
+  }
+
+  fun setNetworkOnline(online: Boolean) {
+    _isNetworkOnline.value = online
+  }
+
+  fun startCustomGestureRecording() {
+    _recordedMotionSamples.value = emptyList()
+    _recordedProximityTokens.value = emptyList()
+    _isRecordingCustomGesture.value = true
+  }
+
+  fun stopCustomGestureRecording() {
+    _isRecordingCustomGesture.value = false
+  }
+
+  fun appendRecordedMotionSample(sample: MotionSample) {
+    if (!_isRecordingCustomGesture.value) return
+    _recordedMotionSamples.update { (it + sample).takeLast(48) }
+  }
+
+  fun appendRecordedProximityToken(token: ProximityPulseToken) {
+    if (!_isRecordingCustomGesture.value) return
+    _recordedProximityTokens.update { (it + token).take(4) }
   }
 
   fun emitControlCommand(command: ServiceControlCommand) {

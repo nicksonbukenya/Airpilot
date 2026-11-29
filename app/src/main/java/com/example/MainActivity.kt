@@ -320,6 +320,16 @@ private fun AirPilotAppShell(
               onCooldownChange = { viewModel.setGestureCooldown(it) },
               onUpdateMapping = { g, a -> viewModel.updateGestureMapping(g, a) },
               onTestGesture = { g -> viewModel.testGesture(g) },
+              onTestCustomGesture = { custom -> viewModel.testCustomGesture(custom) },
+              onToggleCustomGestureEnabled = { id, enabled ->
+                viewModel.toggleCustomGestureEnabled(id, enabled)
+              },
+              onDeleteCustomGesture = { id -> viewModel.deleteCustomGesture(id) },
+              onStartCustomRecording = { viewModel.startCustomGestureRecording() },
+              onStopCustomRecording = { viewModel.stopCustomGestureRecording() },
+              onSaveCustomGesture = { name, scope, kind, sig, tokens, action, payload, sens ->
+                viewModel.saveCustomGesture(name, scope, kind, sig, tokens, action, payload, sens)
+              },
               onRequestCameraPermission = {
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
               },

@@ -1,12 +1,19 @@
 package com.example
 
+import com.example.data.CustomAirGesture
+import com.example.data.CustomGestureTriggerKind
+import com.example.data.MotionDirectionToken
+import com.example.data.MotionSample
 import com.example.data.PilotAction
 import com.example.data.PilotMode
+import com.example.data.ProximityPulseToken
 import com.example.data.ShortcutActionType
 import com.example.data.VoiceShortcut
+import com.example.engine.CustomGestureMatcher
 import com.example.engine.ParsedVoiceIntent
 import com.example.engine.VoiceCommandParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -80,5 +87,81 @@ class ExampleUnitTest {
       )
     assertTrue(matched is ParsedVoiceIntent.TypeText)
     assertEquals("Be there in 5 minutes.", (matched as ParsedVoiceIntent.TypeText).text)
+  }
+
+  @Test
+  fun `matches custom camera trajectory offline and respects mode scope`() {
+    val downRightSig =
+      CustomGestureMatcher.encodeDirectionTokens(
+        listOf(MotionDirectionToken.DOWN, MotionDirectionToken.RIGHT)
+      )
+    val customRule =
+      CustomAirGesture(
+        id = "c1",
+        name = "Cook Timer Hook",
+        modeScope = PilotMode.COOKING.name,
+        triggerKind = CustomGestureTriggerKind.CAMERA_TRAJECTORY,
+        patternSignature = downRightSig,
+        motionTokens = "↓ Down • → Right",
+        action = PilotAction.SET_FIVE_MIN_TIMER,
+        actionPayload = "5",
+        sensitivityOverride = 0.7f,
+        isEnabled = true,
+        triggerCount = 0,
+        createdAt = 1L,
+      )
+
+    val liveMotion =
+      listOf(
+        MotionSample(0.02f, 0.25f),
+        MotionSample(0.01f, 0.30f),
+        MotionSample(0.03f, 0.28f),
+        MotionSample(0.24f, 0.02f),
+        MotionSample(0.28f, -0.01f),
+        MotionSample(0.26f, 0.01f),
+      )
+
+    val matchedCooking =
+      CustomGestureMatcher.matchCameraTrajectory(liveMotion, listOf(customRule), PilotMode.COOKING)
+    assertEquals("c1", matchedCooking?.id)
+
+    val ignoredInDriving =
+      CustomGestureMatcher.matchCameraTrajectory(liveMotion, listOf(customRule), PilotMode.DRIVING)
+    assertNull(ignoredInDriving)
+  }
+
+  @Test
+  fun `matches custom proximity rhythm patterns offline`() {
+    val tripleWave =
+      CustomAirGesture(
+        id = "p1",
+        name = "Triple Wave Home",
+        modeScope = "ALL",
+        triggerKind = CustomGestureTriggerKind.PROXIMITY_RHYTHM,
+        patternSignature = "W-W-W",
+        motionTokens = "Wave • Wave • Wave",
+        action = PilotAction.GO_HOME,
+        actionPayload = "",
+        sensitivityOverride = 0.7f,
+        isEnabled = true,
+        triggerCount = 0,
+        createdAt = 1L,
+      )
+
+    val matched =
+      CustomGestureMatcher.matchProximityRhythm(
+        listOf(ProximityPulseToken.WAVE, ProximityPulseToken.WAVE, ProximityPulseToken.WAVE),
+        listOf(tripleWave),
+        PilotMode.UNIVERSAL,
+      )
+    assertEquals("p1", matched?.id)
+
+    val nonMatch =
+      CustomGestureMatcher.matchProximityRhythm(
+        listOf(ProximityPulseToken.WAVE, ProximityPulseToken.HOLD),
+        listOf(tripleWave),
+        PilotMode.UNIVERSAL,
+      )
+    assertNull(nonMatch)
   }
 }

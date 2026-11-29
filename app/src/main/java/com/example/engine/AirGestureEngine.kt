@@ -10,12 +10,17 @@ import android.os.Looper
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.example.data.AirGestureType
+import com.example.data.CustomAirGesture
+import com.example.data.MotionSample
+import com.example.data.PilotMode
+import com.example.data.ProximityPulseToken
 import kotlin.math.abs
 import kotlin.math.hypot
 
 class AirGestureEngine(
   context: Context,
   private val onGestureDetected: (AirGestureType) -> Unit,
+  private val onCustomGestureDetected: (CustomAirGesture) -> Unit = {},
 ) : SensorEventListener {
 
   private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -25,28 +30,66 @@ class AirGestureEngine(
   var proximityEnabled: Boolean = true
   var sensitivity: Float = 0.65f
   var cooldownMs: Long = 750L
+  @Volatile var customGestures: List<CustomAirGesture> = emptyList()
+  @Volatile var activeMode: PilotMode = PilotMode.UNIVERSAL
 
   private var isListeningProximity = false
   private var nearStartMs = 0L
   private var isCurrentlyNear = false
-  private var lastWaveTimestampMs = 0L
+  private var holdFiredForCurrentNear = false
   private var lastGestureTriggerMs = 0L
+  private val proximitySequence = mutableListOf<ProximityPulseToken>()
 
-  private val pendingSingleWaveRunnable = Runnable {
+  private val settleProximitySequenceRunnable = Runnable {
+    val tokens = proximitySequence.toList()
+    proximitySequence.clear()
+    if (tokens.isEmpty() || AirPilotBus.isRecordingCustomGesture.value) return@Runnable
+
     val now = System.currentTimeMillis()
-    if (now - lastGestureTriggerMs >= cooldownMs) {
+    if (now - lastGestureTriggerMs < cooldownMs) return@Runnable
+
+    val customMatch =
+      CustomGestureMatcher.matchProximityRhythm(tokens, customGestures, activeMode)
+    if (customMatch != null) {
       lastGestureTriggerMs = now
-      onGestureDetected(AirGestureType.WAVE_SINGLE)
+      onCustomGestureDetected(customMatch)
+      return@Runnable
+    }
+
+    val builtIn =
+      when {
+        tokens == listOf(ProximityPulseToken.WAVE) -> AirGestureType.WAVE_SINGLE
+        tokens == listOf(ProximityPulseToken.WAVE, ProximityPulseToken.WAVE) ->
+          AirGestureType.WAVE_DOUBLE
+        tokens == listOf(ProximityPulseToken.HOLD) -> AirGestureType.PALM_HOLD
+        else -> null
+      }
+    if (builtIn != null) {
+      lastGestureTriggerMs = now
+      onGestureDetected(builtIn)
     }
   }
 
   private val holdTriggerRunnable = Runnable {
-    if (isCurrentlyNear) {
-      val now = System.currentTimeMillis()
-      if (now - lastGestureTriggerMs >= cooldownMs) {
-        lastGestureTriggerMs = now
-        lastWaveTimestampMs = 0L
-        onGestureDetected(AirGestureType.PALM_HOLD)
+    if (isCurrentlyNear && !holdFiredForCurrentNear) {
+      holdFiredForCurrentNear = true
+      if (AirPilotBus.isRecordingCustomGesture.value) {
+        AirPilotBus.appendRecordedProximityToken(ProximityPulseToken.HOLD)
+        return@Runnable
+      }
+      proximitySequence.add(ProximityPulseToken.HOLD)
+      mainHandler.removeCallbacks(settleProximitySequenceRunnable)
+      // If user has no custom proximity gestures starting with HOLD, trigger PALM_HOLD immediately
+      val hasMultiHoldCustom =
+        customGestures.any {
+          it.isEnabled &&
+            it.patternSignature.startsWith("H-") &&
+            (it.modeScope == "ALL" || it.modeScope == activeMode.name)
+        }
+      if (!hasMultiHoldCustom && proximitySequence.size == 1) {
+        settleProximitySequenceRunnable.run()
+      } else {
+        mainHandler.postDelayed(settleProximitySequenceRunnable, 700L)
       }
     }
   }
@@ -69,9 +112,11 @@ class AirGestureEngine(
       sensorManager.unregisterListener(this)
       isListeningProximity = false
     }
-    mainHandler.removeCallbacks(pendingSingleWaveRunnable)
+    mainHandler.removeCallbacks(settleProximitySequenceRunnable)
     mainHandler.removeCallbacks(holdTriggerRunnable)
+    proximitySequence.clear()
     isCurrentlyNear = false
+    holdFiredForCurrentNear = false
     AirPilotBus.updateSensorTelemetry { it.copy(proximityNear = false) }
   }
 
@@ -94,27 +139,40 @@ class AirGestureEngine(
 
     if (nowNear && !isCurrentlyNear) {
       isCurrentlyNear = true
+      holdFiredForCurrentNear = false
       nearStartMs = now
+      mainHandler.removeCallbacks(settleProximitySequenceRunnable)
       mainHandler.removeCallbacks(holdTriggerRunnable)
-      mainHandler.postDelayed(holdTriggerRunnable, 750L)
+      mainHandler.postDelayed(holdTriggerRunnable, 700L)
     } else if (!nowNear && isCurrentlyNear) {
       isCurrentlyNear = false
       mainHandler.removeCallbacks(holdTriggerRunnable)
       val duration = now - nearStartMs
-      // Quick wave (hand hovered briefly < 550ms)
-      if (duration in 30L..550L) {
-        if (now - lastWaveTimestampMs in 120L..900L) {
-          mainHandler.removeCallbacks(pendingSingleWaveRunnable)
-          lastWaveTimestampMs = 0L
-          if (now - lastGestureTriggerMs >= cooldownMs) {
-            lastGestureTriggerMs = now
-            onGestureDetected(AirGestureType.WAVE_DOUBLE)
-          }
-        } else {
-          lastWaveTimestampMs = now
-          mainHandler.removeCallbacks(pendingSingleWaveRunnable)
-          mainHandler.postDelayed(pendingSingleWaveRunnable, 340L)
+      if (!holdFiredForCurrentNear && duration in 25L..620L) {
+        if (AirPilotBus.isRecordingCustomGesture.value) {
+          AirPilotBus.appendRecordedProximityToken(ProximityPulseToken.WAVE)
+          return
         }
+        proximitySequence.add(ProximityPulseToken.WAVE)
+        mainHandler.removeCallbacks(settleProximitySequenceRunnable)
+        val hasLongerPrefix =
+          customGestures.any {
+            val currentCode = CustomGestureMatcher.encodeProximityTokens(proximitySequence)
+            it.isEnabled &&
+              (it.modeScope == "ALL" || it.modeScope == activeMode.name) &&
+              it.patternSignature.startsWith("$currentCode-")
+          }
+        val settleDelay =
+          when {
+            proximitySequence.size >= 4 -> 40L
+            hasLongerPrefix -> 650L
+            proximitySequence.size == 1 -> 420L
+            else -> 360L
+          }
+        mainHandler.postDelayed(settleProximitySequenceRunnable, settleDelay)
+      } else if (holdFiredForCurrentNear && !AirPilotBus.isRecordingCustomGesture.value) {
+        mainHandler.removeCallbacks(settleProximitySequenceRunnable)
+        mainHandler.postDelayed(settleProximitySequenceRunnable, 550L)
       }
     }
   }
@@ -135,7 +193,9 @@ class AirGestureEngine(
     private var accumDx = 0f
     private var accumDy = 0f
     private var motionFrames = 0
+    private var quietFrames = 0
     private var staticCoverFrames = 0
+    private val trajectoryBuffer = mutableListOf<MotionSample>()
 
     override fun analyze(image: ImageProxy) {
       try {
@@ -166,7 +226,6 @@ class AirGestureEngine(
         prevLumaGrid = currentGrid
         if (previous == null) return
 
-        // Sensitivity maps 0.2..1.0 -> luma diff threshold 36 down to 14
         val diffThreshold = (42f - sensitivity * 26f).toInt().coerceIn(14, 38)
         var sumWeight = 0f
         var weightedX = 0f
@@ -188,9 +247,8 @@ class AirGestureEngine(
         }
 
         val now = System.currentTimeMillis()
-        // Check palm cover (very low brightness across frame)
         val avgLuma = currentGrid.average()
-        if (avgLuma < 22.0) {
+        if (avgLuma < 22.0 && !AirPilotBus.isRecordingCustomGesture.value) {
           staticCoverFrames++
           if (staticCoverFrames == 14 && now - lastGestureTriggerMs >= cooldownMs) {
             lastGestureTriggerMs = now
@@ -201,18 +259,29 @@ class AirGestureEngine(
         }
 
         if (activeCells >= 5 && sumWeight > 0f) {
+          quietFrames = 0
           val cx = weightedX / sumWeight / gridCols.toFloat()
           val cy = weightedY / sumWeight / gridRows.toFloat()
 
           if (hasPrevCentroid) {
-            // Adjust for camera sensor rotation so horizontal/vertical vectors align with screen
             val rawDx = cx - prevCentroidX
             val rawDy = cy - prevCentroidY
             val (screenDx, screenDy) = mapToScreenSpace(rawDx, rawDy, image.imageInfo.rotationDegrees)
 
-            accumDx += screenDx
-            accumDy += screenDy
-            motionFrames++
+            val sample = MotionSample(screenDx, screenDy)
+            if (AirPilotBus.isRecordingCustomGesture.value) {
+              if (hypot(screenDx, screenDy) > 0.015f) {
+                AirPilotBus.appendRecordedMotionSample(sample)
+              }
+            } else {
+              if (hypot(screenDx, screenDy) > 0.012f) {
+                trajectoryBuffer.add(sample)
+                if (trajectoryBuffer.size > 28) trajectoryBuffer.removeAt(0)
+              }
+              accumDx += screenDx
+              accumDy += screenDy
+              motionFrames++
+            }
 
             val mag = hypot(accumDx, accumDy)
             AirPilotBus.updateSensorTelemetry {
@@ -224,20 +293,19 @@ class AirGestureEngine(
               )
             }
 
-            val swipeThreshold = (0.34f - sensitivity * 0.16f).coerceIn(0.14f, 0.30f)
-            if (motionFrames >= 2 && mag >= swipeThreshold && now - lastGestureTriggerMs >= cooldownMs) {
-              lastGestureTriggerMs = now
-              val detected =
-                if (abs(accumDx) >= abs(accumDy)) {
-                  if (accumDx < 0f) AirGestureType.AIR_SWIPE_LEFT else AirGestureType.AIR_SWIPE_RIGHT
-                } else {
-                  if (accumDy < 0f) AirGestureType.AIR_SWIPE_UP else AirGestureType.AIR_SWIPE_DOWN
+            if (!AirPilotBus.isRecordingCustomGesture.value) {
+              val hasActiveCameraCustom =
+                customGestures.any {
+                  it.isEnabled &&
+                    it.triggerKind.name == "CAMERA_TRAJECTORY" &&
+                    (it.modeScope == "ALL" || it.modeScope == activeMode.name)
                 }
-              accumDx = 0f
-              accumDy = 0f
-              motionFrames = 0
-              hasPrevCentroid = false
-              onGestureDetected(detected)
+
+              val swipeThreshold = (0.34f - sensitivity * 0.16f).coerceIn(0.14f, 0.30f)
+              // If user has custom multi-direction camera gestures, wait briefly for trajectory completion
+              if (!hasActiveCameraCustom && motionFrames >= 2 && mag >= swipeThreshold && now - lastGestureTriggerMs >= cooldownMs) {
+                dispatchBuiltInSwipe(now)
+              }
             }
           }
           prevCentroidX = cx
@@ -245,9 +313,40 @@ class AirGestureEngine(
           hasPrevCentroid = true
         } else {
           hasPrevCentroid = false
-          accumDx *= 0.4f
-          accumDy *= 0.4f
-          motionFrames = 0
+          quietFrames++
+          if (!AirPilotBus.isRecordingCustomGesture.value && quietFrames == 2 && (trajectoryBuffer.isNotEmpty() || motionFrames >= 2)) {
+            if (now - lastGestureTriggerMs >= cooldownMs) {
+              val customMatch =
+                CustomGestureMatcher.matchCameraTrajectory(
+                  trajectoryBuffer.toList(),
+                  customGestures,
+                  activeMode,
+                )
+              if (customMatch != null) {
+                lastGestureTriggerMs = now
+                trajectoryBuffer.clear()
+                accumDx = 0f
+                accumDy = 0f
+                motionFrames = 0
+                onCustomGestureDetected(customMatch)
+              } else {
+                val mag = hypot(accumDx, accumDy)
+                val swipeThreshold = (0.34f - sensitivity * 0.16f).coerceIn(0.14f, 0.30f)
+                if (motionFrames >= 2 && mag >= swipeThreshold) {
+                  dispatchBuiltInSwipe(now)
+                }
+              }
+            }
+            trajectoryBuffer.clear()
+            accumDx = 0f
+            accumDy = 0f
+            motionFrames = 0
+          }
+          if (quietFrames > 3) {
+            accumDx *= 0.4f
+            accumDy *= 0.4f
+            motionFrames = 0
+          }
           AirPilotBus.updateSensorTelemetry {
             it.copy(
               cameraActive = true,
@@ -262,8 +361,23 @@ class AirGestureEngine(
       }
     }
 
+    private fun dispatchBuiltInSwipe(now: Long) {
+      lastGestureTriggerMs = now
+      val detected =
+        if (abs(accumDx) >= abs(accumDy)) {
+          if (accumDx < 0f) AirGestureType.AIR_SWIPE_LEFT else AirGestureType.AIR_SWIPE_RIGHT
+        } else {
+          if (accumDy < 0f) AirGestureType.AIR_SWIPE_UP else AirGestureType.AIR_SWIPE_DOWN
+        }
+      accumDx = 0f
+      accumDy = 0f
+      motionFrames = 0
+      trajectoryBuffer.clear()
+      hasPrevCentroid = false
+      onGestureDetected(detected)
+    }
+
     private fun mapToScreenSpace(dx: Float, dy: Float, rotationDegrees: Int): Pair<Float, Float> {
-      // Front camera is horizontally mirrored for the user facing the display
       return when (rotationDegrees) {
         90 -> -dy to -dx
         270 -> dy to dx

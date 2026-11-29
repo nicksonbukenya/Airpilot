@@ -7,6 +7,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
@@ -17,14 +20,21 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AirGestureType
 import com.example.data.AirPilotPreferences
 import com.example.data.CommandLogEntry
+import com.example.data.CustomAirGesture
+import com.example.data.CustomGestureTriggerKind
+import com.example.data.GestureDefaults
 import com.example.data.GestureEvent
+import com.example.data.MotionSample
 import com.example.data.PilotAction
 import com.example.data.PilotMode
 import com.example.data.PreferencesRepository
+import com.example.data.ProximityPulseToken
 import com.example.data.SensorTelemetryState
 import com.example.data.ShortcutActionType
 import com.example.data.ThemeMode
 import com.example.data.VoiceShortcut
+import com.example.data.local.AirPilotDatabase
+import com.example.data.local.GestureMappingRepository
 import com.example.engine.ActionDispatcher
 import com.example.engine.AirGestureEngine
 import com.example.engine.AirPilotBus
@@ -35,10 +45,13 @@ import com.example.service.AirPilotAccessibilityService
 import com.example.service.AirPilotForegroundService
 import com.example.service.AirPilotVoiceImeService
 import java.util.UUID
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -57,10 +70,16 @@ data class SystemReadinessState(
 
 data class AirPilotUiState(
   val prefs: AirPilotPreferences = AirPilotPreferences(),
+  val builtInMappings: Map<AirGestureType, PilotAction> = GestureDefaults.defaultMappings(),
+  val customGestures: List<CustomAirGesture> = emptyList(),
   val readiness: SystemReadinessState = SystemReadinessState(),
+  val isNetworkOnline: Boolean = true,
   val isServiceRunning: Boolean = false,
   val isVoiceListening: Boolean = false,
   val isDictationMode: Boolean = false,
+  val isRecordingCustomGesture: Boolean = false,
+  val recordedMotionSamples: List<MotionSample> = emptyList(),
+  val recordedProximityTokens: List<ProximityPulseToken> = emptyList(),
   val partialTranscript: String = "",
   val lastRecognizedText: String = "",
   val micRmsDb: Float = 0f,
@@ -74,72 +93,116 @@ data class AirPilotUiState(
   val scratchpadText: String = "",
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AirPilotViewModel(application: Application) : AndroidViewModel(application) {
 
   private val appContext = application.applicationContext
   private val prefsRepo = PreferencesRepository(appContext)
+  private val gestureRepo =
+    GestureMappingRepository(AirPilotDatabase.getInstance(appContext).gestureMappingDao())
   private val readinessFlow = MutableStateFlow(SystemReadinessState())
   private val scratchpadFlow = MutableStateFlow("")
 
   private val localDispatcher = ActionDispatcher(appContext)
   val inAppGestureEngine: AirGestureEngine
+  private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
   val uiState: StateFlow<AirPilotUiState>
 
   init {
+    viewModelScope.launch { gestureRepo.ensureSeeded() }
+    registerNetworkObserver()
+
     inAppGestureEngine =
-      AirGestureEngine(appContext) { gesture ->
-        val prefs = uiState.value.prefs
-        if (AirPilotBus.isServiceRunning.value) {
-          // Avoid duplicate trigger if background service camera is already bound
-          if (!prefs.backgroundCameraEnabled) {
-            AirPilotBus.emitControlCommand(ServiceControlCommand.TriggerGesture(gesture))
+      AirGestureEngine(
+        context = appContext,
+        onGestureDetected = { gesture ->
+          val current = uiState.value
+          if (AirPilotBus.isServiceRunning.value) {
+            if (!current.prefs.backgroundCameraEnabled) {
+              AirPilotBus.emitControlCommand(ServiceControlCommand.TriggerGesture(gesture))
+            }
+          } else {
+            localDispatcher.executeGesture(gesture, current.builtInMappings)
           }
-        } else {
-          localDispatcher.executeGesture(gesture, prefs.gestureMappings)
-        }
-      }
+        },
+        onCustomGestureDetected = { custom ->
+          val current = uiState.value
+          if (AirPilotBus.isServiceRunning.value) {
+            if (!current.prefs.backgroundCameraEnabled) {
+              AirPilotBus.emitControlCommand(ServiceControlCommand.TriggerCustomGesture(custom))
+            }
+          } else {
+            localDispatcher.executeCustomGesture(custom)
+            viewModelScope.launch { gestureRepo.incrementTriggerCount(custom.id) }
+          }
+        },
+      )
 
     localDispatcher.onLocalTypingFallback = { edit -> applyScratchpadEdit(edit) }
-    localDispatcher.onModeChanged = { mode -> setPilotMode(mode, applyPreset = true) }
+    localDispatcher.onModeChanged = { mode -> setPilotMode(mode, applyPreset = false) }
+
+    val builtInRoomFlow =
+      prefsRepo.preferencesFlow
+        .map { it.activeMode }
+        .flatMapLatest { mode -> gestureRepo.observeBuiltInMappings(mode) }
+
+    val coreFlow =
+      combine(
+        prefsRepo.preferencesFlow,
+        builtInRoomFlow,
+        gestureRepo.customGesturesFlow,
+        readinessFlow,
+        AirPilotBus.isNetworkOnline,
+      ) { prefs, builtInMap, customList, readiness, online ->
+        PartialCore(prefs, builtInMap, customList, readiness, online)
+      }
+
+    val runtimeFlow =
+      combine(
+        AirPilotBus.isServiceRunning,
+        AirPilotBus.isVoiceListening,
+        AirPilotBus.isDictationMode,
+        AirPilotBus.isRecordingCustomGesture,
+        AirPilotBus.recordedMotionSamples,
+      ) { running, listening, dictating, recording, recordedSamples ->
+        PartialRuntime(running, listening, dictating, recording, recordedSamples)
+      }
+
+    val voiceFlow =
+      combine(
+        AirPilotBus.partialTranscript,
+        AirPilotBus.lastRecognizedText,
+        AirPilotBus.micRmsDb,
+        AirPilotBus.lastActionFeedback,
+        AirPilotBus.commandHistory,
+      ) { partial, finalTxt, rms, feedback, history ->
+        PartialVoice(partial, finalTxt, rms, feedback, history)
+      }
+
+    val sensorsFlow =
+      combine(
+        AirPilotBus.focusedFieldPackage,
+        AirPilotBus.focusedFieldHint,
+        AirPilotBus.hasFocusedEditable,
+        AirPilotBus.lastDetectedGesture,
+        AirPilotBus.sensorTelemetry,
+      ) { pkg, hint, editable, gesture, telemetry ->
+        PartialSensors(pkg, hint, editable, gesture, telemetry)
+      }
 
     uiState =
       combine(
-          prefsRepo.preferencesFlow,
-          readinessFlow,
-          AirPilotBus.isServiceRunning,
-          AirPilotBus.isVoiceListening,
-          AirPilotBus.isDictationMode,
-        ) { prefs, readiness, running, listening, dictating ->
-          PartialCore(prefs, readiness, running, listening, dictating)
-        }
-        .combine(
-          combine(
-            AirPilotBus.partialTranscript,
-            AirPilotBus.lastRecognizedText,
-            AirPilotBus.micRmsDb,
-            AirPilotBus.lastActionFeedback,
-            AirPilotBus.commandHistory,
-          ) { partial, finalTxt, rms, feedback, history ->
-            PartialVoice(partial, finalTxt, rms, feedback, history)
-          }
-        ) { core, voice ->
-          core to voice
-        }
-        .combine(
-          combine(
-            AirPilotBus.focusedFieldPackage,
-            AirPilotBus.focusedFieldHint,
-            AirPilotBus.hasFocusedEditable,
-            AirPilotBus.lastDetectedGesture,
-            AirPilotBus.sensorTelemetry,
-          ) { pkg, hint, editable, gesture, telemetry ->
-            PartialSensors(pkg, hint, editable, gesture, telemetry)
-          }
-        ) { (core, voice), sensors ->
-          Triple(core, voice, sensors)
-        }
-        .combine(scratchpadFlow) { (core, voice, sensors), scratchpad ->
+          coreFlow,
+          runtimeFlow,
+          voiceFlow,
+          sensorsFlow,
+          combine(scratchpadFlow, AirPilotBus.recordedProximityTokens) { scratch, proxTokens ->
+            scratch to proxTokens
+          },
+        ) { core, runtime, voice, sensors, (scratchpad, proxTokens) ->
+          inAppGestureEngine.activeMode = core.prefs.activeMode
+          inAppGestureEngine.customGestures = core.customList
           inAppGestureEngine.sensitivity = core.prefs.gestureSensitivity
           inAppGestureEngine.cooldownMs = core.prefs.gestureCooldownMs
           inAppGestureEngine.proximityEnabled = core.prefs.proximityGestureEnabled
@@ -147,11 +210,17 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
           localDispatcher.voiceFeedbackEnabled = core.prefs.voiceFeedbackEnabled
 
           AirPilotUiState(
-            prefs = core.prefs,
+            prefs = core.prefs.copy(gestureMappings = core.builtInMap),
+            builtInMappings = core.builtInMap,
+            customGestures = core.customList,
             readiness = core.readiness,
-            isServiceRunning = core.running,
-            isVoiceListening = core.listening,
-            isDictationMode = core.dictating,
+            isNetworkOnline = core.online,
+            isServiceRunning = runtime.running,
+            isVoiceListening = runtime.listening,
+            isDictationMode = runtime.dictating,
+            isRecordingCustomGesture = runtime.recording,
+            recordedMotionSamples = runtime.recordedSamples,
+            recordedProximityTokens = proxTokens,
             partialTranscript = voice.partial,
             lastRecognizedText = voice.finalTxt,
             micRmsDb = voice.rms,
@@ -172,6 +241,39 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
         )
 
     refreshSystemReadiness()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    connectivityCallback?.let { cb ->
+      val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+      runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+  }
+
+  private fun registerNetworkObserver() {
+    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val active = cm.activeNetwork
+    val caps = active?.let { cm.getNetworkCapabilities(it) }
+    AirPilotBus.setNetworkOnline(
+      caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    )
+
+    val callback =
+      object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          AirPilotBus.setNetworkOnline(true)
+        }
+
+        override fun onLost(network: Network) {
+          val remaining = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+          AirPilotBus.setNetworkOnline(
+            remaining?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+          )
+        }
+      }
+    connectivityCallback = callback
+    runCatching { cm.registerDefaultNetworkCallback(callback) }
   }
 
   fun refreshSystemReadiness() {
@@ -252,8 +354,65 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
     if (AirPilotBus.isServiceRunning.value) {
       AirPilotBus.emitControlCommand(ServiceControlCommand.TriggerGesture(gesture))
     } else {
-      localDispatcher.executeGesture(gesture, uiState.value.prefs.gestureMappings)
+      localDispatcher.executeGesture(gesture, uiState.value.builtInMappings)
     }
+  }
+
+  fun testCustomGesture(custom: CustomAirGesture) {
+    if (AirPilotBus.isServiceRunning.value) {
+      AirPilotBus.emitControlCommand(ServiceControlCommand.TriggerCustomGesture(custom))
+    } else {
+      localDispatcher.executeCustomGesture(custom)
+      viewModelScope.launch { gestureRepo.incrementTriggerCount(custom.id) }
+    }
+  }
+
+  fun startCustomGestureRecording() {
+    AirPilotBus.startCustomGestureRecording()
+  }
+
+  fun stopCustomGestureRecording() {
+    AirPilotBus.stopCustomGestureRecording()
+  }
+
+  fun saveCustomGesture(
+    name: String,
+    modeScope: String,
+    triggerKind: CustomGestureTriggerKind,
+    patternSignature: String,
+    motionTokens: String,
+    action: PilotAction,
+    actionPayload: String,
+    sensitivityOverride: Float,
+  ) {
+    if (name.isBlank() || patternSignature.isBlank()) return
+    val item =
+      CustomAirGesture(
+        id = UUID.randomUUID().toString(),
+        name = name.trim(),
+        modeScope = modeScope,
+        triggerKind = triggerKind,
+        patternSignature = patternSignature,
+        motionTokens = motionTokens,
+        action = action,
+        actionPayload = actionPayload.trim(),
+        sensitivityOverride = sensitivityOverride.coerceIn(0.2f, 1.0f),
+        isEnabled = true,
+        triggerCount = 0,
+        createdAt = System.currentTimeMillis(),
+      )
+    viewModelScope.launch {
+      gestureRepo.saveCustomGesture(item)
+      AirPilotBus.setActionFeedback("Saved custom gesture: ${item.name}")
+    }
+  }
+
+  fun toggleCustomGestureEnabled(id: String, enabled: Boolean) {
+    viewModelScope.launch { gestureRepo.setCustomGestureEnabled(id, enabled) }
+  }
+
+  fun deleteCustomGesture(id: String) {
+    viewModelScope.launch { gestureRepo.deleteCustomGesture(id) }
   }
 
   fun executeQuickAction(action: PilotAction) {
@@ -295,8 +454,13 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
-  fun setPilotMode(mode: PilotMode, applyPreset: Boolean = true) {
-    viewModelScope.launch { prefsRepo.setPilotMode(mode, applyModePreset = applyPreset) }
+  fun setPilotMode(mode: PilotMode, applyPreset: Boolean = false) {
+    viewModelScope.launch {
+      prefsRepo.setPilotMode(mode, applyModePreset = false)
+      if (applyPreset) {
+        gestureRepo.ensureSeeded()
+      }
+    }
   }
 
   fun setThemeMode(mode: ThemeMode) {
@@ -340,11 +504,13 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun updateGestureMapping(gesture: AirGestureType, action: PilotAction) {
-    viewModelScope.launch { prefsRepo.updateGestureMapping(gesture, action) }
+    val activeMode = uiState.value.prefs.activeMode
+    viewModelScope.launch { gestureRepo.updateBuiltInMapping(activeMode, gesture, action) }
   }
 
   fun resetGestureMappings() {
-    viewModelScope.launch { prefsRepo.resetGestureMappings(uiState.value.prefs.activeMode) }
+    val activeMode = uiState.value.prefs.activeMode
+    viewModelScope.launch { gestureRepo.resetBuiltInMappingsForMode(activeMode) }
   }
 
   fun addCustomShortcut(phrase: String, actionType: ShortcutActionType, payload: String) {
@@ -394,10 +560,18 @@ class AirPilotViewModel(application: Application) : AndroidViewModel(application
 
   private data class PartialCore(
     val prefs: AirPilotPreferences,
+    val builtInMap: Map<AirGestureType, PilotAction>,
+    val customList: List<CustomAirGesture>,
     val readiness: SystemReadinessState,
+    val online: Boolean,
+  )
+
+  private data class PartialRuntime(
     val running: Boolean,
     val listening: Boolean,
     val dictating: Boolean,
+    val recording: Boolean,
+    val recordedSamples: List<MotionSample>,
   )
 
   private data class PartialVoice(

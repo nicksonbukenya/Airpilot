@@ -13,6 +13,7 @@ import android.provider.AlarmClock
 import android.view.KeyEvent
 import com.example.data.AirGestureType
 import com.example.data.CommandSource
+import com.example.data.CustomAirGesture
 import com.example.data.PilotAction
 import com.example.data.PilotMode
 import com.example.service.AirPilotAccessibilityService
@@ -58,6 +59,26 @@ class ActionDispatcher(private val context: Context) {
       vibratePulse()
       if (voiceFeedbackEnabled && action != PilotAction.TOGGLE_VOICE_LISTENING) {
         onSpeak?.invoke(action.label)
+      }
+    }
+  }
+
+  fun executeCustomGesture(custom: CustomAirGesture) {
+    val ok = executeAction(custom.action, custom.actionPayload)
+    val outcome =
+      if (ok) "${custom.name} → ${custom.action.label}"
+      else "${custom.name}: enable Accessibility for global control"
+    AirPilotBus.setActionFeedback(outcome)
+    AirPilotBus.appendLog(
+      source = CommandSource.GESTURE,
+      trigger = "Custom: ${custom.name} (${custom.motionTokens})",
+      outcome = outcome,
+      succeeded = ok,
+    )
+    if (ok) {
+      vibratePulse()
+      if (voiceFeedbackEnabled && custom.action != PilotAction.TOGGLE_VOICE_LISTENING) {
+        onSpeak?.invoke(custom.action.label)
       }
     }
   }
@@ -190,7 +211,7 @@ class ActionDispatcher(private val context: Context) {
     }
   }
 
-  fun executeAction(action: PilotAction): Boolean {
+  fun executeAction(action: PilotAction, payload: String = ""): Boolean {
     val a11y = AirPilotAccessibilityService.instance
     return when (action) {
       PilotAction.SCROLL_DOWN ->
@@ -210,11 +231,20 @@ class ActionDispatcher(private val context: Context) {
         a11y?.performGlobalNavigation(AccessibilityService.GLOBAL_ACTION_RECENTS) == true
       PilotAction.OPEN_NOTIFICATIONS ->
         a11y?.performGlobalNavigation(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) == true
+      PilotAction.OPEN_QUICK_SETTINGS ->
+        a11y?.performGlobalNavigation(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS) == true
+      PilotAction.TAKE_SCREENSHOT ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          a11y?.performGlobalNavigation(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT) == true
+        } else {
+          false
+        }
       PilotAction.MEDIA_PLAY_PAUSE -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
       PilotAction.MEDIA_NEXT -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
       PilotAction.MEDIA_PREVIOUS -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
       PilotAction.VOLUME_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
       PilotAction.VOLUME_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+      PilotAction.TOGGLE_MUTE -> adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE)
       PilotAction.TOGGLE_VOICE_LISTENING -> {
         onToggleListening?.invoke()
         true
@@ -225,6 +255,15 @@ class ActionDispatcher(private val context: Context) {
         true
       }
       PilotAction.SUBMIT_ENTER -> submitActiveInput()
+      PilotAction.SET_FIVE_MIN_TIMER -> {
+        val mins = payload.trim().toIntOrNull()?.coerceIn(1, 180) ?: 5
+        launchTimer(mins * 60, "AirPilot Custom Timer")
+      }
+      PilotAction.LAUNCH_MAPS -> launchNavigation(payload.ifBlank { "" })
+      PilotAction.TYPE_QUICK_PHRASE -> {
+        val text = payload.ifBlank { "On my way!" }
+        typeTextInActiveApp(text, submitAfter = false)
+      }
     }
   }
 
